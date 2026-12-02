@@ -1,0 +1,27 @@
+name: Test
+
+on:
+  pull_request:
+    paths:
+      - 'shared/scripts/**'
+      - 'tests/**'
+      - '.github/workflows/test.yml'
+  push:
+    branches: [main]
+    paths:
+      - 'shared/scripts/**'
+      - 'tests/**'
+
+permissions:
+  contents: read
+
+jobs:
+  review-verdict:
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    steps:
+      - uses: actions/checkout@v4
+      - name: Lint scripts
+        run: shellcheck shared/scripts/*.sh tests/review-verdict/run.sh
+      - name: Run review-verdict tests
+        run: bash tests/review-verdict/run.sh

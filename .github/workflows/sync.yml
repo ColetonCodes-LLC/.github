@@ -41,26 +41,34 @@ jobs:
           NEW_VERSION=$(cat "$SHARED_DIR/VERSION")
           BRANCH_NAME="chore/sync-shared-config-v${NEW_VERSION}"
 
+          # Live projects only. This list had drifted badly: it still targeted
+          # pro-act and pro-act-website (both archived) while missing intent,
+          # proact and ignition entirely -- so the three repos under active
+          # development never received shared config at all.
+          #
+          # Deliberately NOT a list of every repo in the org. Dead and dormant
+          # projects do not need a review gate, and adding them just makes this
+          # array rot again.
+          #
+          # This array is temporary. Once the Ignition repo-shell capability owns
+          # claude-code-review.yml, membership is determined by whether a repo has
+          # an ignition.toml -- no central list to maintain. See INF-4.
+          #
+          # Each target maps to the branch its PRs are actually opened against,
+          # so the synced files land where the review workflow runs.
           declare -A TARGETS=(
-            [paperclip]=main
-            [aurora]=main
-            [autotube]=main
-            [family-quest]=main
-            [pro-act]=master
-            [pro-act-website]=main
-            [PrioriPlanner]=main
-            [TCATemplate]=master
-            [coletoncodes-website]=main
-            [family-quest-web]=main
-            [flutter-template]=master
-            [appgrowthco]=main
-            [content-os]=main
+            [intent]=develop
+            [proact]=develop
+            # ignition already has its own claude-code-review.yml on main. The
+            # sync replaces it with the shared copy, which carries the verdict
+            # gate the org ruleset's claude-review check relies on.
+            [ignition]=main
           )
 
           PR_BODY="Automated sync from [ColetonCodes-LLC/.github](https://github.com/ColetonCodes-LLC/.github).
 
           **Updated shared files:**
-          - Workflows (claude.yml, claude-code-review.yml)
+          - Workflows (claude-code-review.yml, paperclip-pr-review.yml; claude.yml only where absent) and scripts (review-verdict.sh)
           - Rules (architecture, anti-slop, tdd, commits, pull-requests, security, agents)
           - Skills (create-pr)
 
@@ -68,29 +76,31 @@ jobs:
 
           Review the diff to ensure no local customizations are overwritten."
 
-          for repo in "${!TARGETS[@]}"; do
-            default_branch="${TARGETS[$repo]}"
-            echo "=== $repo ($default_branch) ==="
+          sync_repo() {
+            local repo="$1" default_branch="$2"
+            local current_version existing_pr WORK_DIR PR_URL
 
             # Check current version
-            current_version=$(gh api "repos/$ORG/$repo/contents/.claude/.shared-version" \
+            current_version=$(gh api "repos/$ORG/$repo/contents/.claude/.shared-version?ref=$default_branch" \
               --jq '.content' 2>&1 | base64 -d 2>&1 || echo "0")
             current_version=$(echo "$current_version" | tr -d '[:space:]')
 
             if [ "$current_version" = "$NEW_VERSION" ]; then
               echo "  Already at v${NEW_VERSION}, skipping"
-              continue
+              return 0
             fi
 
-            # Check if PR already exists
-            existing_pr=$(gh pr list --repo "$ORG/$repo" --head "$BRANCH_NAME" --json number --jq '.[0].number' 2>&1 || echo "")
+            # Check if PR already exists. A gh failure here fails this repo
+            # rather than being mistaken for "a PR exists".
+            existing_pr=$(gh pr list --repo "$ORG/$repo" --head "$BRANCH_NAME" --json number --jq '.[0].number')
             if [ -n "$existing_pr" ]; then
               echo "  PR #$existing_pr already open, skipping"
-              continue
+              return 0
             fi
 
             # Clone target repo
             WORK_DIR=$(mktemp -d)
+            trap 'cd /; rm -rf "$WORK_DIR"' RETURN
             gh repo clone "$ORG/$repo" "$WORK_DIR" -- --depth=1 -b "$default_branch"
 
             cd "$WORK_DIR"
@@ -101,7 +111,20 @@ jobs:
               mkdir -p .github/workflows
               for f in "$SHARED_DIR"/workflows/*.yml; do
                 [ -f "$f" ] || continue
+                # claude.yml is customised per repo (base branch, tool
+                # allowlist): add it where absent, never overwrite it.
+                if [ "$(basename "$f")" = "claude.yml" ] && [ -e .github/workflows/claude.yml ]; then
+                  continue
+                fi
                 cp "$f" ".github/workflows/$(basename "$f")"
+              done
+
+              # Scripts the workflows call (review-verdict.sh gates merges)
+              mkdir -p .github/scripts
+              for f in "$SHARED_DIR"/scripts/*.sh; do
+                [ -f "$f" ] || continue
+                cp "$f" ".github/scripts/$(basename "$f")"
+                chmod +x ".github/scripts/$(basename "$f")"
               done
             fi
 
@@ -115,7 +138,7 @@ jobs:
             # Sync skill files
             if [ -d "$SHARED_DIR/skills" ]; then
               find "$SHARED_DIR/skills" -type f | while read -r f; do
-                rel_path="${f#$SHARED_DIR/skills/}"
+                rel_path="${f#"$SHARED_DIR"/skills/}"
                 mkdir -p ".claude/skills/$(dirname "$rel_path")"
                 cp "$f" ".claude/skills/$rel_path"
               done
@@ -128,12 +151,10 @@ jobs:
             # Check if anything changed
             if git diff --quiet && [ -z "$(git ls-files --others --exclude-standard)" ]; then
               echo "  No changes, skipping"
-              cd /
-              rm -rf "$WORK_DIR"
-              continue
+              return 0
             fi
 
-            # Commit and push
+            # Save and push
             git add -A
             git commit -m "chore: sync shared config (v${NEW_VERSION})"
             git push origin "$BRANCH_NAME" --force 2>&1
@@ -147,10 +168,29 @@ jobs:
               --body "$PR_BODY" 2>&1)
 
             echo "  PR created: $PR_URL"
+          }
 
-            cd /
-            rm -rf "$WORK_DIR"
+          # One repo failing must not stop the others. The subshell carries its
+          # own `set -e` (errexit is ignored inside an `if` or `||` context), and
+          # failures are collected and reported at the end.
+          failed=()
+          for repo in "${!TARGETS[@]}"; do
+            default_branch="${TARGETS[$repo]}"
+            echo "=== $repo ($default_branch) ==="
+            set +e
+            (set -e; sync_repo "$repo" "$default_branch")
+            rc=$?
+            set -e
+            if [ "$rc" -ne 0 ]; then
+              echo "::error::Sync failed for $repo (exit $rc)"
+              failed+=("$repo")
+            fi
             echo
           done
+
+          if [ "${#failed[@]}" -gt 0 ]; then
+            echo "Sync failed for: ${failed[*]}"
+            exit 1
+          fi
 
           echo "Sync complete (v${NEW_VERSION})"
