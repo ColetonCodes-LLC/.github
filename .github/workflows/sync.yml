@@ -59,16 +59,16 @@ jobs:
           declare -A TARGETS=(
             [intent]=develop
             [proact]=develop
-            # ignition is tooling rather than an app, but the org ruleset requires
-            # a claude-review status check on every repo's default branch, so
-            # without this workflow it cannot merge a PR at all.
+            # ignition already has its own claude-code-review.yml on main. The
+            # sync replaces it with the shared copy, which carries the verdict
+            # gate the org ruleset's claude-review check relies on.
             [ignition]=main
           )
 
           PR_BODY="Automated sync from [ColetonCodes-LLC/.github](https://github.com/ColetonCodes-LLC/.github).
 
           **Updated shared files:**
-          - Workflows (claude.yml, claude-code-review.yml) and scripts (review-verdict.sh)
+          - Workflows (claude-code-review.yml, paperclip-pr-review.yml; claude.yml only where absent) and scripts (review-verdict.sh)
           - Rules (architecture, anti-slop, tdd, commits, pull-requests, security, agents)
           - Skills (create-pr)
 
@@ -81,7 +81,7 @@ jobs:
             local current_version existing_pr WORK_DIR PR_URL
 
             # Check current version
-            current_version=$(gh api "repos/$ORG/$repo/contents/.claude/.shared-version" \
+            current_version=$(gh api "repos/$ORG/$repo/contents/.claude/.shared-version?ref=$default_branch" \
               --jq '.content' 2>&1 | base64 -d 2>&1 || echo "0")
             current_version=$(echo "$current_version" | tr -d '[:space:]')
 
@@ -111,6 +111,11 @@ jobs:
               mkdir -p .github/workflows
               for f in "$SHARED_DIR"/workflows/*.yml; do
                 [ -f "$f" ] || continue
+                # claude.yml is customised per repo (base branch, tool
+                # allowlist): add it where absent, never overwrite it.
+                if [ "$(basename "$f")" = "claude.yml" ] && [ -e .github/workflows/claude.yml ]; then
+                  continue
+                fi
                 cp "$f" ".github/workflows/$(basename "$f")"
               done
 

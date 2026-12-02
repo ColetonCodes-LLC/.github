@@ -64,6 +64,20 @@ echo '[[]]' |
   review "$BOT" CHANGES_REQUESTED "$HEAD_SHA" 2; } | slurped |
   expect "approved then changes requested on head fails" 1 CHANGES_REQUESTED
 
+{ review "$BOT" APPROVED "$HEAD_SHA" 1
+  review "$BOT" DISMISSED "$HEAD_SHA" 2; } | slurped |
+  expect "dismissed review is ignored, earlier approval stands" 0 APPROVED
+
+{ review "$BOT" CHANGES_REQUESTED "$HEAD_SHA" 1
+  review "$BOT" DISMISSED "$HEAD_SHA" 2; } | slurped |
+  expect "dismissed review is ignored, earlier changes request stands" 1 CHANGES_REQUESTED
+
+# A decoy: someone else's review carrying a nested object shaped like a bot approval.
+review "$OTHER" COMMENTED "$HEAD_SHA" 1 |
+  jq -c --arg b "$BOT" --arg s "$HEAD_SHA" \
+    '. + {extra: {user: {login: $b}, state: "APPROVED", commit_id: $s}}' | slurped |
+  expect "nested decoy object is not a review" 2 NONE
+
 # More than one page (30 per page): 40 comment reviews, then the decisive one last.
 {
   for i in $(seq 1 40); do review "$BOT" COMMENTED "$HEAD_SHA" "$i"; done

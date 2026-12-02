@@ -24,9 +24,11 @@ if [ "$#" -ne 2 ] || [ -z "$1" ] || [ -z "$2" ]; then
 fi
 
 verdict=$(jq -rs --arg sha "$1" --arg bot "$2" '
-  [.. | objects | select(has("state") and has("commit_id"))]
+  .[0]
+  | [.[] | if type == "array" then .[] else . end]
   | map(select(
-      .user.login == $bot
+      type == "object"
+      and .user.login == $bot
       and .commit_id == $sha
       and (.state == "APPROVED" or .state == "CHANGES_REQUESTED")
     ))
